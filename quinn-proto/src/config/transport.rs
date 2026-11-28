@@ -35,6 +35,7 @@ pub struct TransportConfig {
 
     pub(crate) packet_threshold: u32,
     pub(crate) time_threshold: f32,
+    pub(crate) adaptive_loss_detection: bool,
     pub(crate) initial_rtt: Duration,
     pub(crate) initial_mtu: u16,
     pub(crate) min_mtu: u16,
@@ -171,6 +172,20 @@ impl TransportConfig {
     /// as a factor of RTT
     pub fn time_threshold(&mut self, value: f32) -> &mut Self {
         self.time_threshold = value;
+        self
+    }
+
+    /// Whether to relax the loss detection thresholds after a spurious loss
+    ///
+    /// Packet reordering makes the fixed thresholds declare delivered packets lost, which causes
+    /// needless retransmissions and congestion responses. When enabled, an acknowledgment of a
+    /// packet that was declared lost disables the packet threshold on that path, and the time
+    /// threshold grows from 9/8 up to 2 round-trip times while packets arrive later than it allows,
+    /// like the quic-go used by Hysteria2. The growth starts from 9/8, so with a larger
+    /// [`Self::time_threshold`] it only takes effect once it exceeds that. Lost packets are also
+    /// remembered for 3 probe timeouts instead of 2. Defaults to `false`.
+    pub fn adaptive_loss_detection(&mut self, value: bool) -> &mut Self {
+        self.adaptive_loss_detection = value;
         self
     }
 
@@ -390,6 +405,7 @@ impl Default for TransportConfig {
 
             packet_threshold: 3,
             time_threshold: 9.0 / 8.0,
+            adaptive_loss_detection: false,
             initial_rtt: Duration::from_millis(333), // per spec, intentionally distinct from EXPECTED_RTT
             initial_mtu: INITIAL_MTU,
             min_mtu: INITIAL_MTU,
@@ -428,6 +444,7 @@ impl fmt::Debug for TransportConfig {
             send_fairness,
             packet_threshold,
             time_threshold,
+            adaptive_loss_detection,
             initial_rtt,
             initial_mtu,
             min_mtu,
@@ -458,6 +475,7 @@ impl fmt::Debug for TransportConfig {
             .field("send_fairness", send_fairness)
             .field("packet_threshold", packet_threshold)
             .field("time_threshold", time_threshold)
+            .field("adaptive_loss_detection", adaptive_loss_detection)
             .field("initial_rtt", initial_rtt)
             .field("initial_mtu", initial_mtu)
             .field("min_mtu", min_mtu)

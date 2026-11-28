@@ -1532,11 +1532,6 @@ impl Connection {
             }
         };
 
-        if self.detect_spurious_loss(&ack, space) {
-            self.stats.path.spurious_congestion_events += 1;
-            self.path.congestion.on_spurious_congestion_event();
-        }
-
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
@@ -1546,7 +1541,17 @@ impl Connection {
             }
         }
 
+        let (all_spurious, reordering) = self.detect_spurious_loss(now, &ack, space);
+        if all_spurious {
+            self.stats.path.spurious_congestion_events += 1;
+            self.path.congestion.on_spurious_congestion_event();
+        }
+
         if newly_acked.is_empty() {
+            // A raised time threshold applies when the loss detection timer next fires.
+            if let Some(reordering) = reordering {
+                self.relax_loss_thresholds(reordering);
+            }
             return Ok(());
         }
 
@@ -1586,20 +1591,19 @@ impl Connection {
         );
 
         if new_largest && ack_eliciting_acked {
-            let ack_delay = if space != SpaceId::Data {
-                Duration::from_micros(0)
-            } else {
-                cmp::min(
-                    self.ack_frequency.peer_max_ack_delay,
-                    Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
-                )
-            };
+            let ack_delay = self.decode_ack_delay(&ack, space);
             let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
             self.path.rtt.update(ack_delay, rtt);
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
                     Some((space, self.spaces[space].next_packet_number));
             }
+        }
+
+        // Compared with the RTT including this ACK's sample, so a rise in RTT does not count as
+        // reordering.
+        if let Some(reordering) = reordering {
+            self.relax_loss_thresholds(reordering);
         }
 
         // Must be called before crypto/pto_count are clobbered
@@ -1631,13 +1635,30 @@ impl Connection {
         Ok(())
     }
 
-    fn detect_spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId) -> bool {
-        let lost_packets = &mut self.spaces[space].lost_packets;
-
-        if lost_packets.is_empty() {
-            return false;
+    /// Forgets the packets deemed lost that `ack` acknowledges
+    ///
+    /// Returns whether every packet deemed lost has now been acknowledged, and, with adaptive
+    /// loss detection, the longest time one of them acknowledged here took to arrive, to be
+    /// passed to [`Self::relax_loss_thresholds`].
+    fn detect_spurious_loss(
+        &mut self,
+        now: Instant,
+        ack: &frame::Ack,
+        space: SpaceId,
+    ) -> (bool, Option<Duration>) {
+        if self.spaces[space].lost_packets.is_empty() {
+            return (false, None);
         }
 
+        // When the peer received the acknowledged packets, as far as known
+        let acked_at = now
+            .checked_sub(self.decode_ack_delay(ack, space))
+            .unwrap_or(now);
+        let min_packet = self.path.reordering.min_packet;
+        let mut spurious = 0;
+        // Longest time a spuriously lost packet took to arrive after it was sent
+        let mut reordering = Duration::ZERO;
+        let lost_packets = &mut self.spaces[space].lost_packets;
         for range in ack.iter() {
             let spurious_losses: Vec<u64> = lost_packets
                 .range(range.clone())
@@ -1646,7 +1667,13 @@ impl Connection {
                 .collect();
 
             for pn in spurious_losses {
-                lost_packets.remove(&pn);
+                let Some(info) = lost_packets.remove(&pn) else {
+                    continue;
+                };
+                spurious += 1;
+                if pn >= min_packet {
+                    reordering = reordering.max(acked_at.saturating_duration_since(info.time_sent));
+                }
             }
         }
 
@@ -1654,18 +1681,70 @@ impl Connection {
         // then we have raised a spurious congestion event in the past.
         // We cannot conclude when there are remaining packets,
         // but future ACK frames might indicate a spurious loss detection.
-        lost_packets.is_empty()
+        let all_spurious = lost_packets.is_empty();
+
+        self.stats.path.spurious_lost_packets += spurious;
+        let adapt = spurious > 0 && self.config.adaptive_loss_detection && space == SpaceId::Data;
+        (all_spurious, adapt.then_some(reordering))
+    }
+
+    /// Tolerate more reordering after a spurious loss that took `reordering` to arrive
+    fn relax_loss_thresholds(&mut self, reordering: Duration) {
+        self.path.reordering.packet_threshold = false;
+        if reordering > self.loss_delay(SpaceId::Data)
+            && self.path.reordering.time_eighths < MAX_TIME_THRESHOLD_EIGHTHS
+        {
+            self.path.reordering.time_eighths =
+                (2 * self.path.reordering.time_eighths).min(MAX_TIME_THRESHOLD_EIGHTHS);
+            self.path.reordering.min_packet = self.spaces[SpaceId::Data].next_packet_number;
+            trace!(
+                eighths = self.path.reordering.time_eighths,
+                "raised the time threshold for loss detection"
+            );
+        }
+    }
+
+    /// Time after which an unacknowledged packet older than an acknowledged one is deemed lost
+    fn loss_delay(&self, space: SpaceId) -> Duration {
+        let mut time_threshold = self.config.time_threshold;
+        let eighths = self.path.reordering.time_eighths;
+        if space == SpaceId::Data && eighths > 1 {
+            time_threshold = time_threshold.max(f32::from(8 + eighths) / 8.0);
+        }
+        let rtt = self.path.rtt.conservative();
+        cmp::max(rtt.mul_f32(time_threshold), TIMER_GRANULARITY)
+    }
+
+    /// The delay the peer reports for sending an ACK frame, in the data space
+    fn decode_ack_delay(&self, ack: &frame::Ack, space: SpaceId) -> Duration {
+        if space != SpaceId::Data {
+            return Duration::ZERO;
+        }
+        let micros = ack
+            .delay
+            .saturating_mul(1 << self.peer_params.ack_delay_exponent.0);
+        cmp::min(
+            self.ack_frequency.peer_max_ack_delay,
+            Duration::from_micros(micros),
+        )
     }
 
     /// Drain lost packets that we reasonably think will never arrive
     ///
     /// The current criterion is copied from `msquic`:
-    /// discard packets that were sent earlier than 2 probe timeouts ago.
+    /// discard packets that were sent earlier than 2 probe timeouts ago. With adaptive loss
+    /// detection, keep them for 3, like quic-go: once the time threshold is up to 2 round-trip
+    /// times, a later arrival must still be recognised.
     fn drain_lost_packets(&mut self, now: Instant, space: SpaceId) {
-        let two_pto = 2 * self.path.rtt.pto_base();
+        let ptos = if self.config.adaptive_loss_detection {
+            3
+        } else {
+            2
+        };
+        let max_age = ptos * self.path.rtt.pto_base();
 
         let lost_packets = &mut self.spaces[space].lost_packets;
-        lost_packets.retain(|_pn, info| now.saturating_duration_since(info.time_sent) <= two_pto);
+        lost_packets.retain(|_pn, info| now.saturating_duration_since(info.time_sent) <= max_age);
     }
 
     /// Process a new ECN block from an in-order ACK
@@ -1777,11 +1856,12 @@ impl Connection {
         let mut lost_packets = Vec::<u64>::new();
         let mut lost_mtu_probe = None;
         let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
-        let rtt = self.path.rtt.conservative();
-        let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
+        let loss_delay = self.loss_delay(pn_space);
 
         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
-        let packet_threshold = self.config.packet_threshold as u64;
+        // `None` once reordering has been observed with adaptive loss detection
+        let packet_threshold = (pn_space != SpaceId::Data || self.path.reordering.packet_threshold)
+            .then_some(self.config.packet_threshold as u64);
         let mut size_of_lost_packets = 0u64;
 
         // InPersistentCongestion: Determine if all packets in the time period before the newest
@@ -1807,7 +1887,9 @@ impl Connection {
             // However, we avoid this subtraction as it can panic and there's no
             // saturating equivalent of this substraction operation with a Duration.
             let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
-            if packet_too_old || largest_acked_packet >= packet + packet_threshold {
+            let packet_reordered = packet_threshold
+                .is_some_and(|threshold| largest_acked_packet >= packet + threshold);
+            if packet_too_old || packet_reordered {
                 if Some(packet) == in_flight_mtu_probe {
                     // Lost MTU probes are not included in `lost_packets`, because they should not
                     // trigger a congestion control response
@@ -3859,6 +3941,18 @@ impl Connection {
         Some(packet.payload.to_vec())
     }
 
+    /// The current probe timeout, without the peer's maximum ACK delay
+    #[cfg(test)]
+    pub(crate) fn pto_base(&self) -> Duration {
+        self.path.rtt.pto_base()
+    }
+
+    /// The time threshold of adaptive loss detection on the current path, in eighths above one
+    #[cfg(test)]
+    pub(crate) fn time_threshold_eighths(&self) -> u8 {
+        self.path.reordering.time_eighths
+    }
+
     /// The number of bytes of packets containing retransmittable frames that have not been
     /// acknowledged or declared lost.
     #[cfg(test)]
@@ -4307,6 +4401,9 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
 
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
+
+/// Largest time threshold of adaptive loss detection, `(8 + 8) / 8 = 2` round-trip times
+const MAX_TIME_THRESHOLD_EIGHTHS: u8 = 8;
 
 /// Maximum number of 1-RTT packets buffered while the handshake completes
 const MAX_EARLY_1RTT_PACKETS: usize = 16;

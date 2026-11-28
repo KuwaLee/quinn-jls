@@ -50,8 +50,35 @@ pub(super) struct PathData {
     #[cfg(feature = "qlog")]
     recovery_metrics: RecoveryMetrics,
 
+    /// Loss detection thresholds relaxed after spurious losses
+    pub(super) reordering: ReorderingTolerance,
+
     /// Tag uniquely identifying a path in a connection
     generation: u64,
+}
+
+/// How much packet reordering loss detection tolerates on a path
+///
+/// Only changes with [`TransportConfig::adaptive_loss_detection`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ReorderingTolerance {
+    /// Whether the packet threshold declares losses
+    pub(super) packet_threshold: bool,
+    /// The time threshold is at least `(8 + time_eighths) / 8` round-trip times
+    pub(super) time_eighths: u8,
+    /// Only spurious losses of packets numbered at least this raise `time_eighths`, so that one
+    /// burst of reordering raises it once
+    pub(super) min_packet: u64,
+}
+
+impl Default for ReorderingTolerance {
+    fn default() -> Self {
+        Self {
+            packet_threshold: true,
+            time_eighths: 1,
+            min_packet: 0,
+        }
+    }
 }
 
 impl PathData {
@@ -104,6 +131,7 @@ impl PathData {
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
+            reordering: ReorderingTolerance::default(),
             generation,
         }
     }
@@ -139,6 +167,7 @@ impl PathData {
             first_packet: None,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
+            reordering: prev.reordering,
             generation,
         }
     }

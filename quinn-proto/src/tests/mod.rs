@@ -285,6 +285,170 @@ fn stats_include_congestion_controller_bandwidth_estimate() {
     assert_eq!(stats.path.bandwidth_estimate, Some(BANDWIDTH_ESTIMATE));
 }
 
+/// A connection with a 200ms round trip: packets older than an acknowledged one are lost after
+/// 225ms at 9/8, and after 250ms at 10/8.
+fn reordering_pair(adaptive: bool) -> (Pair, ConnectionHandle, StreamId) {
+    // A large initial window lets the pacer send a few datagrams at once.
+    let mut cubic = congestion::CubicConfig::default();
+    cubic.initial_window(1 << 20);
+    let mut transport = TransportConfig::default();
+    transport
+        .adaptive_loss_detection(adaptive)
+        .mtu_discovery_config(None)
+        .congestion_controller_factory(Arc::new(cubic));
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(100);
+    let (client_ch, _) = pair.connect_with(config);
+    pair.drive();
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    (pair, client_ch, s)
+}
+
+/// Sends five small datagrams from the client and delivers the first one `delay` after the other
+/// four, returning how many packets the client declared lost.
+fn reorder_round(
+    pair: &mut Pair,
+    client_ch: ConnectionHandle,
+    s: StreamId,
+    delay: Duration,
+) -> u64 {
+    // Let the pacer refill.
+    pair.time += Duration::from_secs(1);
+    let lost_before = pair.client_conn_mut(client_ch).stats().path.lost_packets;
+    for _ in 0..5 {
+        pair.client_send(client_ch, s).write(&[42; 100]).unwrap();
+        pair.drive_client();
+    }
+    assert_eq!(pair.server.inbound.len(), 5);
+    let (arrival, ecn, datagram) = pair.server.inbound.pop_front().unwrap();
+    pair.server
+        .inbound
+        .push_back((arrival + delay, ecn, datagram));
+    pair.drive();
+    pair.client_conn_mut(client_ch).stats().path.lost_packets - lost_before
+}
+
+#[test]
+fn adaptive_loss_detection_tolerates_reordering() {
+    let _guard = subscribe();
+
+    for adaptive in [false, true] {
+        let (mut pair, client_ch, s) = reordering_pair(adaptive);
+        // Reordered past the packet threshold, so declared lost and then acknowledged.
+        let delay = Duration::from_millis(1);
+        assert_eq!(reorder_round(&mut pair, client_ch, s, delay), 1);
+        // The same reordering again is tolerated once the packet threshold is disabled.
+        let lost = reorder_round(&mut pair, client_ch, s, delay);
+        assert_eq!(lost, u64::from(!adaptive), "adaptive {adaptive}");
+        let stats = pair.client_conn_mut(client_ch).stats();
+        assert_eq!(stats.path.spurious_lost_packets, 1 + u64::from(!adaptive));
+        assert_eq!(pair.client_conn_mut(client_ch).time_threshold_eighths(), 1);
+    }
+}
+
+#[test]
+fn adaptive_loss_detection_raises_time_threshold() {
+    let _guard = subscribe();
+
+    let (mut pair, client_ch, s) = reordering_pair(true);
+    // Disable the packet threshold first.
+    let delay = Duration::from_millis(1);
+    assert_eq!(reorder_round(&mut pair, client_ch, s, delay), 1);
+
+    // 100ms of reordering is over the time threshold, which is raised.
+    let delay = Duration::from_millis(100);
+    assert_eq!(reorder_round(&mut pair, client_ch, s, delay), 1);
+    assert_eq!(pair.client_conn_mut(client_ch).time_threshold_eighths(), 2);
+    // 37ms of reordering was over 9/8 but is within 10/8.
+    let delay = Duration::from_millis(37);
+    assert_eq!(reorder_round(&mut pair, client_ch, s, delay), 0);
+    assert_eq!(pair.client_conn_mut(client_ch).time_threshold_eighths(), 2);
+}
+
+#[test]
+fn adaptive_loss_detection_ignores_rise_in_rtt() {
+    let _guard = subscribe();
+
+    let (mut pair, client_ch, s) = reordering_pair(true);
+    pair.time += Duration::from_secs(1);
+    for _ in 0..5 {
+        pair.client_send(client_ch, s).write(&[42; 100]).unwrap();
+        pair.drive_client();
+    }
+    let (_, ecn, first) = pair.server.inbound.pop_front().unwrap();
+    pair.time = pair.server.inbound.back().unwrap().0;
+    pair.drive_server();
+
+    // The round trip of the next packets grows to 3.1s. The client declares the first packet lost
+    // on this ACK, and retransmits.
+    pair.latency = Duration::from_secs(3);
+    pair.time += Duration::from_millis(100);
+    pair.drive_client();
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 1);
+    pair.client_send(client_ch, s).write(&[42; 100]).unwrap();
+    pair.drive_client();
+
+    // The first packet arrives with them, so one ACK brings both the larger RTT and the late
+    // packet, which took no longer than the new loss delay allows.
+    let arrival = pair.server.inbound.back().unwrap().0;
+    pair.server.inbound.push_back((arrival, ecn, first));
+    pair.latency = Duration::from_millis(100);
+    pair.time = arrival;
+    pair.drive_server();
+    pair.time += Duration::from_millis(100);
+    pair.drive_client();
+
+    let stats = pair.client_conn_mut(client_ch).stats();
+    assert_eq!(stats.path.spurious_lost_packets, 1);
+    assert!(
+        stats.path.rtt > Duration::from_millis(500),
+        "{:?}",
+        stats.path.rtt
+    );
+    assert_eq!(pair.client_conn_mut(client_ch).time_threshold_eighths(), 1);
+}
+
+#[test]
+fn adaptive_loss_detection_remembers_late_packets() {
+    let _guard = subscribe();
+
+    let (mut pair, client_ch, s) = reordering_pair(true);
+    pair.time += Duration::from_secs(1);
+    let sent = pair.time;
+    for _ in 0..5 {
+        pair.client_send(client_ch, s).write(&[42; 100]).unwrap();
+        pair.drive_client();
+    }
+    let (_, ecn, first) = pair.server.inbound.pop_front().unwrap();
+    pair.drive();
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 1);
+
+    // Another ACK about 2.5 probe timeouts after the lost packet was sent drains old records. It
+    // arrives a round trip and the server's ACK delay, 225ms, after the packet it acknowledges.
+    let pto = pair.client_conn_mut(client_ch).pto_base();
+    let send_at = sent + pto * 5 / 2 - Duration::from_millis(225);
+    assert!(pair.time < send_at);
+    pair.time = send_at;
+    pair.client_send(client_ch, s).write(&[42; 100]).unwrap();
+    pair.drive();
+    let age = pair.time - sent;
+    let pto = pair.client_conn_mut(client_ch).pto_base();
+    assert!(2 * pto < age && age < 3 * pto, "age {age:?}, pto {pto:?}");
+
+    // The packet then arrives, and is still recognised as spuriously lost. The server may delay
+    // its ACK by 25ms; the connections are otherwise idle, so deliver it by hand.
+    pair.server.inbound.push_back((pair.time, ecn, first));
+    pair.drive_server();
+    pair.time += Duration::from_millis(25);
+    pair.drive_server();
+    pair.time += pair.latency;
+    pair.drive_client();
+    let stats = pair.client_conn_mut(client_ch).stats();
+    assert_eq!(stats.path.spurious_lost_packets, 1);
+}
+
 #[test]
 fn congestion_controller_chooses_new_path_controller() {
     let _guard = subscribe();

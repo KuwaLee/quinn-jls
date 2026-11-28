@@ -286,6 +286,233 @@ fn stats_include_congestion_controller_bandwidth_estimate() {
 }
 
 #[test]
+fn congestion_controller_chooses_new_path_controller() {
+    let _guard = subscribe();
+
+    /// Fixed-window controller that counts the paths it was carried over
+    #[derive(Clone)]
+    struct PathController {
+        paths: u64,
+    }
+
+    impl congestion::Controller for PathController {
+        fn on_congestion_event(
+            &mut self,
+            _now: Instant,
+            _sent: Instant,
+            _is_persistent_congestion: bool,
+            _is_ecn: bool,
+            _lost_bytes: u64,
+        ) {
+        }
+
+        fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+        fn window(&self) -> u64 {
+            1_000_000
+        }
+
+        fn for_new_path(
+            &self,
+            _now: Instant,
+            _current_mtu: u16,
+        ) -> Option<Box<dyn congestion::Controller>> {
+            Some(Box::new(Self {
+                paths: self.paths + 1,
+            }))
+        }
+
+        fn clone_box(&self) -> Box<dyn congestion::Controller> {
+            Box::new(self.clone())
+        }
+
+        fn initial_window(&self) -> u64 {
+            1_000_000
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+    }
+
+    struct PathControllerFactory;
+
+    impl congestion::ControllerFactory for PathControllerFactory {
+        fn build(
+            self: Arc<Self>,
+            _now: Instant,
+            _current_mtu: u16,
+        ) -> Box<dyn congestion::Controller> {
+            Box::new(PathController { paths: 0 })
+        }
+    }
+
+    fn paths(pair: &mut Pair, server_ch: ConnectionHandle) -> u64 {
+        pair.server_conn_mut(server_ch)
+            .congestion_state()
+            .clone_box()
+            .into_any()
+            .downcast::<PathController>()
+            .unwrap()
+            .paths
+    }
+
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(PathControllerFactory));
+    let mut server_config = server_config();
+    server_config.transport_config(Arc::new(transport));
+    let mut pair = Pair::new(Default::default(), server_config);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    assert_eq!(paths(&mut pair, server_ch), 0);
+
+    // An IPv6 port change is not treated as a NAT rebinding, so the server resets congestion
+    // state, unless the controller carries it over.
+    pair.client.addr = SocketAddr::new(
+        Ipv6Addr::LOCALHOST.into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+    assert_eq!(paths(&mut pair, server_ch), 1);
+}
+
+#[test]
+fn congestion_controller_counts_lost_packets() {
+    let _guard = subscribe();
+
+    #[derive(Default)]
+    struct Losses {
+        packets: u64,
+        bytes: u64,
+    }
+
+    /// NewReno that records the losses it is told about
+    struct CountingController {
+        inner: Box<dyn congestion::Controller>,
+        losses: Arc<Mutex<Losses>>,
+    }
+
+    impl congestion::Controller for CountingController {
+        fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+            self.inner.on_sent(now, bytes, last_packet_number);
+        }
+
+        fn on_ack(
+            &mut self,
+            now: Instant,
+            sent: Instant,
+            bytes: u64,
+            app_limited: bool,
+            rtt: &RttEstimator,
+        ) {
+            self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+        }
+
+        fn on_end_acks(
+            &mut self,
+            now: Instant,
+            in_flight: u64,
+            app_limited: bool,
+            largest_packet_num_acked: Option<u64>,
+        ) {
+            self.inner
+                .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        }
+
+        fn on_packets_lost(&mut self, now: Instant, lost_packets: u64) {
+            self.losses.lock().unwrap().packets += lost_packets;
+            self.inner.on_packets_lost(now, lost_packets);
+        }
+
+        fn on_congestion_event(
+            &mut self,
+            now: Instant,
+            sent: Instant,
+            is_persistent_congestion: bool,
+            is_ecn: bool,
+            lost_bytes: u64,
+        ) {
+            self.losses.lock().unwrap().bytes += lost_bytes;
+            self.inner
+                .on_congestion_event(now, sent, is_persistent_congestion, is_ecn, lost_bytes);
+        }
+
+        fn on_mtu_update(&mut self, new_mtu: u16) {
+            self.inner.on_mtu_update(new_mtu);
+        }
+
+        fn window(&self) -> u64 {
+            self.inner.window()
+        }
+
+        fn clone_box(&self) -> Box<dyn congestion::Controller> {
+            Box::new(Self {
+                inner: self.inner.clone_box(),
+                losses: self.losses.clone(),
+            })
+        }
+
+        fn initial_window(&self) -> u64 {
+            self.inner.initial_window()
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+    }
+
+    struct CountingControllerFactory(Arc<Mutex<Losses>>);
+
+    impl congestion::ControllerFactory for CountingControllerFactory {
+        fn build(
+            self: Arc<Self>,
+            now: Instant,
+            current_mtu: u16,
+        ) -> Box<dyn congestion::Controller> {
+            Box::new(CountingController {
+                inner: Arc::new(congestion::NewRenoConfig::default()).build(now, current_mtu),
+                losses: self.0.clone(),
+            })
+        }
+    }
+
+    let losses = Arc::new(Mutex::new(Losses::default()));
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(CountingControllerFactory(losses.clone())));
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(config);
+    pair.drive();
+    let lost_before = pair.client_conn_mut(client_ch).stats().path.lost_packets;
+    *losses.lock().unwrap() = Losses::default();
+
+    // Lose a few small packets
+    const PACKETS: u64 = 5;
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    for _ in 0..PACKETS {
+        pair.client_send(client_ch, s).write(&[42; 100]).unwrap();
+        pair.drive_client();
+    }
+    assert_eq!(pair.server.inbound.len(), PACKETS as usize);
+    pair.server.inbound.clear();
+    pair.drive();
+
+    let lost = pair.client_conn_mut(client_ch).stats().path.lost_packets - lost_before;
+    assert_eq!(lost, PACKETS);
+    let losses = losses.lock().unwrap();
+    assert_eq!(losses.packets, PACKETS);
+    // Counting full-sized packets from the lost bytes would undercount them.
+    assert!(losses.bytes < PACKETS * 1200, "lost {} bytes", losses.bytes);
+}
+
+#[test]
 fn draft_version_compat() {
     let _guard = subscribe();
 

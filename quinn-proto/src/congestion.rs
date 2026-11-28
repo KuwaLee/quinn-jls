@@ -45,6 +45,14 @@ pub trait Controller: Send + Sync {
     ) {
     }
 
+    /// Packets were deemed lost
+    ///
+    /// Called right before the [`Self::on_congestion_event`] of a loss, with the number of lost
+    /// packets that counted towards the bytes in flight, the packets whose acknowledgments reach
+    /// [`Self::on_ack`]. Not called for ECN triggers.
+    #[allow(unused_variables)]
+    fn on_packets_lost(&mut self, now: Instant, lost_packets: u64) {}
+
     /// Packets were deemed lost or marked congested
     ///
     /// `in_persistent_congestion` indicates whether all packets sent within the persistent
@@ -71,6 +79,30 @@ pub trait Controller: Send + Sync {
 
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
+
+    /// Rate at which packets should be paced, in bytes per second
+    ///
+    /// By default (`None`), the pacer derives the send rate from [`Self::window`] and the
+    /// smoothed RTT. A controller that sets the send rate directly returns `Some`; packets are
+    /// then paced at exactly this rate, while [`Self::window`] still bounds the bytes in flight.
+    ///
+    /// Unlike [`ControllerMetrics::pacing_rate`], this is in bytes per second.
+    fn pacing_rate(&self) -> Option<u64> {
+        None
+    }
+
+    /// Controller to use on a new network path
+    ///
+    /// Called when the peer moves to an address that does not look like a NAT rebinding, where
+    /// congestion state is reset (RFC 9000 §9.4). By default (`None`), the new path gets a
+    /// controller built from the [`ControllerFactory`]. A controller whose send rate does not
+    /// depend on the path, such as one sending at a configured rate, may return the controller
+    /// to use instead. Sending on the new path is still limited by anti-amplification until the
+    /// path is validated.
+    #[allow(unused_variables)]
+    fn for_new_path(&self, now: Instant, current_mtu: u16) -> Option<Box<dyn Controller>> {
+        None
+    }
 
     /// Retrieve implementation-specific metrics used to populate connection statistics and `qlog`
     /// traces when they are enabled
